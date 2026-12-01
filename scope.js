@@ -17,7 +17,9 @@ const ADC_REFERENCE = 5;
 
 // Provisional estimate only.
 // Calibrate using known safe DC voltages for better accuracy.
-const DEFAULT_ZERO_ADC = 331;
+// const DEFAULT_ZERO_ADC = 331;
+const DEFAULT_ZERO_ADC = 314;
+
 
 const CALIBRATION_KEY = "nanoScopeCalibrationV1";
 
@@ -93,7 +95,8 @@ let rateStartTime = performance.now();
 
 let calibration = {
     zeroADC: DEFAULT_ZERO_ADC,
-    countsPerVolt: 8.4,
+    // countsPerVolt: 8.4,
+    countsPerVolt: 8.93,
     calibrated: false
 };
 
