@@ -18,12 +18,13 @@ const adcMax = () => (1 << S.bits) - 1;
 let port, reader, writer, readTask;
 let connected = false, streaming = false, paused = false;
 const samples = new Uint16Array(MAXS);
-let idx = 0, cnt = 0, latest = 0;
+let idx = 0, cnt = 0, latest = 0, total = 0;
 let rate = 0, smRate = 0, rc = 0, rt = performance.now();
 let ps = 0, pc = 0, lo = 0;
 
 function addSample(a) {
   if (a > adcMax()) return;
+  total++;
   latest = a; samples[idx] = a; idx = (idx + 1) % MAXS; if (cnt < MAXS) cnt++;
   rc++;
   const now = performance.now();
@@ -88,6 +89,7 @@ async function disconnectNano() {
 }
 
 function setUI() {
+  dirty = true;
   $("connect").disabled = connected;
   $("stream").disabled = $("disconnect").disabled = !connected;
   $("pause").disabled = !connected;
@@ -102,9 +104,17 @@ const lin = new Uint16Array(MAXS), volts = new Float32Array(MAXS);
 let vn = 0, vRate = 0;
 const view = { start: 0, win: 2, trig: false, level: 0, pre: 0 };
 
+// copies only the newest samples that the current time/div and trigger search need
 function snapshot() {
-  if (cnt < MAXS) { lin.set(samples.subarray(0, cnt)); return cnt; }
-  lin.set(samples.subarray(idx), 0); lin.set(samples.subarray(0, idx), MAXS - idx); return MAXS;
+  const need = Math.min(cnt, Math.max(4096, Math.ceil(smRate * TS[S.ti] * HD / 1000) * 2 + 16));
+  const first = (idx - need + MAXS) % MAXS;
+  if (first + need <= MAXS) lin.set(samples.subarray(first, first + need));
+  else {
+    const a = MAXS - first;
+    lin.set(samples.subarray(first), 0);
+    lin.set(samples.subarray(0, need - a), a);
+  }
+  return need;
 }
 
 function computeView() {
@@ -153,14 +163,16 @@ function freq() {
 }
 
 // ---------- drawing ----------
-const cv = $("scope"), x = cv.getContext("2d");
+const cv = $("scope"), x = cv.getContext("2d", { alpha: false });
 let W = 1, H = 1, col = {};
+let dirty = true, lastTotal = -1, lastR = 0, lastF = 0;
 
 function readColors() {
   const c = getComputedStyle(document.documentElement), g = n => c.getPropertyValue(n).trim();
   col = { bg: g("--s-bg"), grid: g("--s-grid"), axis: g("--s-axis"), text: g("--s-text"), trig: g("--trig"), trace: g("--accent") };
 }
 function resize() {
+  dirty = true;
   const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
   W = r.width; H = r.height; cv.width = Math.round(W * d); cv.height = Math.round(H * d);
   x.setTransform(d, 0, 0, d, 0, 0);
@@ -171,15 +183,31 @@ const ln = (a, b, c, d) => { x.beginPath(); x.moveTo(a, b); x.lineTo(c, d); x.st
 const fmtT = ms => ms < 1 ? ms * 1000 + " \u00b5s" : ms + " ms";
 const fmtV = v => (Math.abs(v) < 0.005 ? 0 : v).toFixed(2) + " V";
 
+// grid is drawn once into an offscreen canvas and reused every frame
+let gridCv = null, gridKey = "";
+function gridLayer() {
+  const d = window.devicePixelRatio || 1, key = `${W}|${H}|${d}|${S.theme}`;
+  if (key !== gridKey) {
+    gridKey = key;
+    gridCv = document.createElement("canvas");
+    gridCv.width = Math.round(W * d); gridCv.height = Math.round(H * d);
+    const g = gridCv.getContext("2d"); g.setTransform(d, 0, 0, d, 0, 0);
+    const dw = W / HD, dh = H / VD;
+    const L = (a, b, c, e) => { g.beginPath(); g.moveTo(a, b); g.lineTo(c, e); g.stroke(); };
+    g.fillStyle = col.bg; g.fillRect(0, 0, W, H); g.lineWidth = 1;
+    for (let i = 0; i <= HD; i++) { g.strokeStyle = i === HD / 2 ? col.axis : col.grid; L(i * dw, 0, i * dw, H); }
+    for (let i = 0; i <= VD; i++) { g.strokeStyle = i === VD / 2 ? col.axis : col.grid; L(0, i * dh, W, i * dh); }
+    g.strokeStyle = col.axis;
+    for (let i = 0; i <= HD * 5; i++) L(i * dw / 5, H / 2 - 3, i * dw / 5, H / 2 + 3);
+    for (let i = 0; i <= VD * 5; i++) L(W / 2 - 3, i * dh / 5, W / 2 + 3, i * dh / 5);
+  }
+  return gridCv;
+}
+
 function draw() {
   const dw = W / HD, dh = H / VD, vdiv = VS[S.vi];
   const Y = v => H / 2 - (v / vdiv + S.pos) * dh;
-  x.fillStyle = col.bg; x.fillRect(0, 0, W, H); x.lineWidth = 1;
-  for (let i = 0; i <= HD; i++) { x.strokeStyle = i === HD / 2 ? col.axis : col.grid; ln(i * dw, 0, i * dw, H); }
-  for (let i = 0; i <= VD; i++) { x.strokeStyle = i === VD / 2 ? col.axis : col.grid; ln(0, i * dh, W, i * dh); }
-  x.strokeStyle = col.axis;
-  for (let i = 0; i <= HD * 5; i++) ln(i * dw / 5, H / 2 - 3, i * dw / 5, H / 2 + 3);
-  for (let i = 0; i <= VD * 5; i++) ln(W / 2 - 3, i * dh / 5, W / 2 + 3, i * dh / 5);
+  x.drawImage(gridLayer(), 0, 0, W, H);
 
   x.font = "12px ui-monospace,Consolas,monospace"; x.fillStyle = col.text; x.textAlign = "left";
   x.fillText(`${fmtT(TS[S.ti])}/div   ${vdiv} V/div`, 10, 18);
@@ -206,15 +234,14 @@ function draw() {
     }
   }
   x.strokeStyle = col.trace; x.lineWidth = 2; x.lineJoin = "round";
-  if (S.theme === "dark") { x.shadowColor = col.trace; x.shadowBlur = 8; }
-  x.stroke(); x.shadowBlur = 0;
+  x.stroke();
 
   // markers: ground (left), trigger level (right)
   x.fillStyle = col.trace; x.textAlign = "left";
   const gy = Y(0); x.beginPath(); x.moveTo(0, gy - 6); x.lineTo(10, gy); x.lineTo(0, gy + 6); x.fill();
   if (S.edge !== "off") {
     const ty = Y(view.level);
-    x.strokeStyle = col.trig; x.setLineDash([4, 6]); x.globalAlpha = .5; ln(0, ty, W, ty); x.setLineDash([]); x.globalAlpha = 1;
+    x.lineWidth = 1; x.strokeStyle = col.trig; x.setLineDash([4, 6]); x.globalAlpha = .5; ln(0, ty, W, ty); x.setLineDash([]); x.globalAlpha = 1;
     x.fillStyle = col.trig; x.beginPath(); x.moveTo(W, ty - 6); x.lineTo(W - 10, ty); x.lineTo(W, ty + 6); x.fill();
     if (view.trig) { const tx = view.pre / win * W; x.beginPath(); x.moveTo(tx - 5, 0); x.lineTo(tx + 5, 0); x.lineTo(tx, 8); x.fill(); }
   }
@@ -243,9 +270,11 @@ function readouts() {
   if (!$("modal").hidden) calStatus();
 }
 
-let lastR = 0;
 function frame(t) {
   requestAnimationFrame(frame);
+  if (t - lastF < 33) return;                              // cap at about 30 fps
+  if (!dirty && (paused || total === lastTotal)) return;   // nothing changed
+  lastF = t; lastTotal = total; dirty = false;
   if (!paused) {
     vn = snapshot(); vRate = smRate;
     for (let i = 0; i < vn; i++) volts[i] = (lin[i] - cal.zero) / cal.cpv;
@@ -266,7 +295,7 @@ function calStatus() {
 }
 $("capZero").onclick = () => {
   const a = avgADC(); if (a === null) return toast("Connect and press Run first");
-  cal.zero = a; saveCal(); calStatus(); toast("Zero captured: " + a.toFixed(1));
+  cal.zero = a; saveCal(); calStatus(); dirty = true; toast("Zero captured: " + a.toFixed(1));
 };
 $("capRef").onclick = () => {
   const a = avgADC(), v = +$("known").value;
@@ -274,17 +303,18 @@ $("capRef").onclick = () => {
   if (!v) return toast("Enter a non-zero voltage");
   const d = a - cal.zero; if (Math.abs(d) < 2) return toast("Too close to zero, check the reference");
   const c = d / v; if (Math.abs(c) < 0.01 || Math.abs(c) > adcMax()) return toast("Result out of range");
-  cal.cpv = c; saveCal(); calStatus(); toast("Counts/Volt: " + c.toFixed(3));
+  cal.cpv = c; saveCal(); calStatus(); dirty = true; toast("Counts/Volt: " + c.toFixed(3));
 };
-$("resetCal").onclick = () => { const k = (adcMax() + 1) / 1024; cal = { zero: 314 * k, cpv: 8.93 * k }; saveCal(); calStatus(); toast("Calibration reset"); };
+$("resetCal").onclick = () => { const k = (adcMax() + 1) / 1024; cal = { zero: 314 * k, cpv: 8.93 * k }; saveCal(); calStatus(); dirty = true; toast("Calibration reset"); };
 $("bits").onchange = e => {
   const o = adcMax() + 1; S.bits = +e.target.value; const k = (adcMax() + 1) / o;
-  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); toast("Recalibrate for the new ADC"); calStatus();
+  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); dirty = true; toast("Recalibrate for the new ADC"); calStatus();
 };
 
 // ---------- controls ----------
 function pct(el) { el.style.setProperty("--p", (el.value - el.min) / (el.max - el.min) * 100 + "%"); }
 function syncControls() {
+  dirty = true;
   $("tS").value = S.ti; $("vS").value = S.vi; $("pS").value = S.pos; $("lS").value = S.lvl;
   $("autoLvl").checked = S.auto; $("lS").disabled = S.auto; $("bits").value = S.bits;
   $("tL").textContent = fmtT(TS[S.ti]); $("vL").textContent = VS[S.vi] + " V";
