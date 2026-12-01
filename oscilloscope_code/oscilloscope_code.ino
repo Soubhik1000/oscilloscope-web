@@ -12,8 +12,14 @@ const uint8_t BATCH_SIZE = 32;
 bool streaming = false;
 uint16_t batch[BATCH_SIZE];
 
+// void setup() {
+//   // Serial.begin(115200);
+//   Serial.begin(500000);
+// }
+
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(1000000);
+  ADCSRA = (ADCSRA & 0xF8) | 0x04;   // ADC prescaler 16 (about 1 MHz ADC clock)
 }
 
 void loop() {

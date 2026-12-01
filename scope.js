@@ -1,7 +1,15 @@
 "use strict";
 
 // ---------- constants & persisted state ----------
-const BAUD = 115200, MAXS = 16384, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8;
+// const BAUD = 115200;
+
+// const BAUD = 500000;
+// const MAXS = 16384;
+
+const BAUD = 1000000;   // must match Serial.begin
+const MAXS = 65536;     // bigger buffer, so the slow time/div steps still fill the screen
+
+const H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8;
 const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
 const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
 const $ = id => document.getElementById(id);
