@@ -1,15 +1,7 @@
 "use strict";
 
 // ---------- constants & persisted state ----------
-// const BAUD = 115200;
-
-// const BAUD = 500000;
-// const MAXS = 16384;
-
-const BAUD = 1000000;   // must match Serial.begin
-const MAXS = 65536;     // bigger buffer, so the slow time/div steps still fill the screen
-
-const H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8;
+const BAUD = 1000000, MAXS = 65536, H1 = 0xA5, H2 = 0x5A, H3 = 0x5B, HD = 10, VD = 8;
 const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
 const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
 const $ = id => document.getElementById(id);
@@ -28,7 +20,7 @@ let connected = false, streaming = false, paused = false;
 const samples = new Uint16Array(MAXS);
 let idx = 0, cnt = 0, latest = 0, total = 0;
 let rate = 0, smRate = 0, rc = 0, rt = performance.now();
-let ps = 0, pc = 0, lo = 0;
+let ps = 0, pc = 0, lo = 0, m8 = false;
 
 function addSample(a) {
   if (a > adcMax()) return;
@@ -46,10 +38,11 @@ function parse(d) {
   for (const b of d) {
     switch (ps) {
       case 0: if (b === H1) ps = 1; break;
-      case 1: ps = b === H2 ? 2 : (b === H1 ? 1 : 0); break;
-      case 2: pc = b; ps = pc ? 3 : 0; break;
+      case 1: if (b === H2 || b === H3) { m8 = b === H3; ps = 2; } else ps = b === H1 ? 1 : 0; break;
+      case 2: pc = b; ps = pc ? (m8 ? 5 : 3) : 0; break;
       case 3: lo = b; ps = 4; break;
       case 4: addSample(lo | (b << 8)); ps = --pc > 0 ? 3 : 0; break;
+      case 5: addSample(b); ps = --pc > 0 ? 5 : 0; break;
     }
   }
 }
@@ -63,6 +56,7 @@ async function readLoop() {
   if (connected) disconnectNano();   // cable pulled
 }
 
+const sendMode = () => send(S.bits === 8 ? "B" : "A");
 const send = async c => { try { if (writer && connected) await writer.write(new Uint8Array([c.charCodeAt(0)])); } catch (e) { console.error(e); } };
 
 async function connectNano() {
@@ -72,7 +66,7 @@ async function connectNano() {
     await port.open({ baudRate: BAUD });
     connected = true; ps = 0;
     writer = port.writable.getWriter();
-    await send("0");
+    await send("0"); await sendMode();
     readTask = readLoop();
     setUI();
   } catch (e) { console.error(e); toast("Could not connect"); connected = false; port = null; setUI(); }
@@ -82,6 +76,7 @@ async function toggleStream() {
   if (!connected) return;
   streaming = !streaming;
   if (streaming) { idx = cnt = 0; rc = 0; rt = performance.now(); paused = false; }
+  if (streaming) await sendMode();
   await send(streaming ? "1" : "0");
   setUI();
 }
@@ -316,7 +311,7 @@ $("capRef").onclick = () => {
 $("resetCal").onclick = () => { const k = (adcMax() + 1) / 1024; cal = { zero: 314 * k, cpv: 8.93 * k }; saveCal(); calStatus(); dirty = true; toast("Calibration reset"); };
 $("bits").onchange = e => {
   const o = adcMax() + 1; S.bits = +e.target.value; const k = (adcMax() + 1) / o;
-  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); dirty = true; toast("Recalibrate for the new ADC"); calStatus();
+  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); dirty = true; toast("Recalibrate for the new ADC"); sendMode(); calStatus();
 };
 
 // ---------- controls ----------
