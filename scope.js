@@ -1,7 +1,7 @@
 "use strict";
 
 // ---------- constants & persisted state ----------
-const BAUD = 1000000, MAXS = 65536, H1 = 0xA5, H2 = 0x5A, H3 = 0x5B, HD = 10, VD = 8;
+const BAUD = 1000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8, FPS = 30;
 const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
 const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
 const $ = id => document.getElementById(id);
@@ -13,6 +13,7 @@ let cal = load("nanoScopeCalibrationV2", { zero: 314, cpv: 8.93 });   // cpv = A
 const saveS = () => store("nanoScopeSettingsV1", S);
 const saveCal = () => store("nanoScopeCalibrationV2", cal);
 const adcMax = () => (1 << S.bits) - 1;
+if (S.bits === 8) { S.bits = 10; cal.zero *= 4; cal.cpv *= 4; saveS(); saveCal(); }   // 8-bit mode was removed
 
 // ---------- serial + sample buffer ----------
 let port, reader, writer, readTask;
@@ -20,30 +21,29 @@ let connected = false, streaming = false, paused = false;
 const samples = new Uint16Array(MAXS);
 let idx = 0, cnt = 0, latest = 0, total = 0;
 let rate = 0, smRate = 0, rc = 0, rt = performance.now();
-let ps = 0, pc = 0, lo = 0, m8 = false;
+let ps = 0, pc = 0, lo = 0;
 
-function addSample(a) {
-  if (a > adcMax()) return;
-  total++;
-  latest = a; samples[idx] = a; idx = (idx + 1) % MAXS; if (cnt < MAXS) cnt++;
-  rc++;
+// parses a chunk straight into the ring buffer (one clock read per chunk, not per sample)
+function parse(d) {
+  const mx = adcMax();
+  let st = ps, c = pc, l = lo, i = idx, n = cnt, add = 0, last = latest;
+  for (let k = 0, len = d.length; k < len; k++) {
+    const b = d[k];
+    if (st === 3) { l = b; st = 4; }
+    else if (st === 4) {
+      const a = l | (b << 8);
+      if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
+      st = --c > 0 ? 3 : 0;
+    }
+    else if (st === 0) { if (b === H1) st = 1; }
+    else if (st === 1) { st = b === H2 ? 2 : (b === H1 ? 1 : 0); }
+    else { c = b; st = c ? 3 : 0; }
+  }
+  ps = st; pc = c; lo = l; idx = i; cnt = n; latest = last; total += add; rc += add;
   const now = performance.now();
   if (now - rt >= 500) {
     rate = rc / ((now - rt) / 1000); rc = 0; rt = now;
     smRate = smRate ? smRate * 0.7 + rate * 0.3 : rate;
-  }
-}
-
-function parse(d) {
-  for (const b of d) {
-    switch (ps) {
-      case 0: if (b === H1) ps = 1; break;
-      case 1: if (b === H2 || b === H3) { m8 = b === H3; ps = 2; } else ps = b === H1 ? 1 : 0; break;
-      case 2: pc = b; ps = pc ? (m8 ? 5 : 3) : 0; break;
-      case 3: lo = b; ps = 4; break;
-      case 4: addSample(lo | (b << 8)); ps = --pc > 0 ? 3 : 0; break;
-      case 5: addSample(b); ps = --pc > 0 ? 5 : 0; break;
-    }
   }
 }
 
@@ -56,7 +56,6 @@ async function readLoop() {
   if (connected) disconnectNano();   // cable pulled
 }
 
-const sendMode = () => send(S.bits === 8 ? "B" : "A");
 const send = async c => { try { if (writer && connected) await writer.write(new Uint8Array([c.charCodeAt(0)])); } catch (e) { console.error(e); } };
 
 async function connectNano() {
@@ -66,7 +65,7 @@ async function connectNano() {
     await port.open({ baudRate: BAUD });
     connected = true; ps = 0;
     writer = port.writable.getWriter();
-    await send("0"); await sendMode();
+    await send("0");
     readTask = readLoop();
     setUI();
   } catch (e) { console.error(e); toast("Could not connect"); connected = false; port = null; setUI(); }
@@ -76,7 +75,6 @@ async function toggleStream() {
   if (!connected) return;
   streaming = !streaming;
   if (streaming) { idx = cnt = 0; rc = 0; rt = performance.now(); paused = false; }
-  if (streaming) await sendMode();
   await send(streaming ? "1" : "0");
   setUI();
 }
@@ -104,12 +102,12 @@ function setUI() {
 
 // ---------- analysis (volts buffer, trigger, measurements) ----------
 const lin = new Uint16Array(MAXS), volts = new Float32Array(MAXS);
-let vn = 0, vRate = 0;
+let vn = 0, vRate = 0, lastFreq = null;
 const view = { start: 0, win: 2, trig: false, level: 0, pre: 0 };
 
 // copies only the newest samples that the current time/div and trigger search need
 function snapshot() {
-  const need = Math.min(cnt, Math.max(4096, Math.ceil(smRate * TS[S.ti] * HD / 1000) * 2 + 16));
+  const need = Math.min(cnt, Math.ceil(Math.max(smRate * TS[S.ti] * HD / 1000 * 1.6, smRate * 0.06)) + 64);
   const first = (idx - need + MAXS) % MAXS;
   if (first + need <= MAXS) lin.set(samples.subarray(first, first + need));
   else {
@@ -146,23 +144,27 @@ function computeView() {
   }
 }
 
+// frequency from the raw ring buffer (counts), up to 32768 samples, so slow signals work too
 function freq() {
-  const n = vn, m = Math.min(n, 8192), o = n - m;
-  if (m < 50 || vRate <= 0) return null;
-  let mn = Infinity, mx = -Infinity;
-  for (let i = o; i < n; i++) { const v = volts[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+  const m = Math.min(cnt, 32768), r = smRate;
+  if (m < 50 || r <= 0) return null;
+  const o = (idx - m + MAXS) & MASK;
+  let mn = 65535, mx = 0;
+  for (let k = 0; k < m; k++) { const v = samples[(o + k) & MASK]; if (v < mn) mn = v; if (v > mx) mx = v; }
   const pp = mx - mn;
-  if (pp < Math.max(0.25, 4 / Math.abs(cal.cpv))) return null;
+  if (pp < Math.max(0.25 * Math.abs(cal.cpv), 4)) return null;
   const mid = (mn + mx) / 2, low = mid - pp * 0.15;
-  let armed = false, first = 0, last = 0, c = 0;
-  for (let i = o + 1; i < n; i++) {
-    if (volts[i] < low) armed = true;
-    else if (armed && volts[i] >= mid) {
-      const p = i - 1 + (mid - volts[i - 1]) / (volts[i] - volts[i - 1] || 1);
+  let armed = false, first = 0, last = 0, c = 0, prev = samples[o];
+  for (let k = 1; k < m; k++) {
+    const v = samples[(o + k) & MASK];
+    if (v < low) armed = true;
+    else if (armed && v >= mid) {
+      const p = k - 1 + (mid - prev) / (v - prev || 1);
       if (!c) first = p; last = p; c++; armed = false;
     }
+    prev = v;
   }
-  return c >= 2 ? (c - 1) / ((last - first) / vRate) : null;
+  return c >= 2 ? (c - 1) / ((last - first) / r) : null;
 }
 
 // ---------- drawing ----------
@@ -263,7 +265,8 @@ function readouts() {
     const c = b - a + 1;
     setC("mx", fmtV(mx)); setC("mn", fmtV(mn)); setC("vpp", fmtV(mx - mn));
     setC("av", fmtV(s / c)); setC("rms", fmtV(Math.sqrt(q / c)));
-    const f = freq();
+    if (!paused) lastFreq = freq();
+    const f = lastFreq;
     setC("fq", f === null ? "-" : f >= 1000 ? (f / 1000).toFixed(2) + " kHz" : f.toFixed(1) + " Hz");
     setC("pd", f === null ? "-" : 1 / f < 1 ? (1000 / f).toFixed(2) + " ms" : (1 / f).toFixed(2) + " s");
   }
@@ -275,7 +278,7 @@ function readouts() {
 
 function frame(t) {
   requestAnimationFrame(frame);
-  if (t - lastF < 33) return;                              // cap at about 30 fps
+  if (t - lastF < 1000 / FPS - 1) return;                  // frame cap (FPS at the top)
   if (!dirty && (paused || total === lastTotal)) return;   // nothing changed
   lastF = t; lastTotal = total; dirty = false;
   if (!paused) {
@@ -311,7 +314,7 @@ $("capRef").onclick = () => {
 $("resetCal").onclick = () => { const k = (adcMax() + 1) / 1024; cal = { zero: 314 * k, cpv: 8.93 * k }; saveCal(); calStatus(); dirty = true; toast("Calibration reset"); };
 $("bits").onchange = e => {
   const o = adcMax() + 1; S.bits = +e.target.value; const k = (adcMax() + 1) / o;
-  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); dirty = true; toast("Recalibrate for the new ADC"); sendMode(); calStatus();
+  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); dirty = true; toast("Recalibrate for the new ADC"); calStatus();
 };
 
 // ---------- controls ----------
