@@ -1,1138 +1,317 @@
-
 "use strict";
 
-// ==========================================
-// CONFIGURATION
-// ==========================================
+// ---------- constants & persisted state ----------
+const BAUD = 115200, MAXS = 16384, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8;
+const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
+const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
+const $ = id => document.getElementById(id);
+const load = (k, d) => { try { return Object.assign(d, JSON.parse(localStorage.getItem(k))); } catch { return d; } };
+const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { } };
 
-const BAUD_RATE = 115200;
+let S = load("nanoScopeSettingsV1", { theme: "dark", bits: 10, ti: 5, vi: 3, pos: 0, edge: "rising", lvl: 0, auto: true });
+let cal = load("nanoScopeCalibrationV2", { zero: 314, cpv: 8.93 });   // cpv = ADC counts per volt
+const saveS = () => store("nanoScopeSettingsV1", S);
+const saveCal = () => store("nanoScopeCalibrationV2", cal);
+const adcMax = () => (1 << S.bits) - 1;
 
-const MAX_SAMPLES = 8192;
+// ---------- serial + sample buffer ----------
+let port, reader, writer, readTask;
+let connected = false, streaming = false, paused = false;
+const samples = new Uint16Array(MAXS);
+let idx = 0, cnt = 0, latest = 0;
+let rate = 0, smRate = 0, rc = 0, rt = performance.now();
+let ps = 0, pc = 0, lo = 0;
 
-const HEADER_1 = 0xA5;
-const HEADER_2 = 0x5A;
-
-const ADC_MAX = 1023;
-const ADC_REFERENCE = 5;
-
-// Provisional estimate only.
-// Calibrate using known safe DC voltages for better accuracy.
-// const DEFAULT_ZERO_ADC = 331;
-const DEFAULT_ZERO_ADC = 314;
-
-
-const CALIBRATION_KEY = "nanoScopeCalibrationV1";
-
-
-// ==========================================
-// HTML ELEMENTS
-// ==========================================
-
-const connectBtn = document.getElementById("connect");
-const pauseBtn = document.getElementById("pause");
-const streamBtn = document.getElementById("stream");
-const disconnectBtn = document.getElementById("disconnect");
-
-const timeDiv = document.getElementById("timeDiv");
-const voltsDiv = document.getElementById("voltsDiv");
-
-const canvas = document.getElementById("scope");
-const ctx = canvas.getContext("2d");
-
-const valueDisplay = document.getElementById("value");
-
-
-// ==========================================
-// SERIAL STATE
-// ==========================================
-
-let port = null;
-let reader = null;
-let writer = null;
-
-let connected = false;
-let streaming = false;
-let paused = false;
-
-let readTask = null;
-
-
-// ==========================================
-// SAMPLE BUFFER
-// ==========================================
-
-const samples = new Uint16Array(MAX_SAMPLES);
-
-let sampleIndex = 0;
-let sampleCount = 0;
-
-let latestADC = 0;
-let latestVoltage = 0;
-
-let totalADC = 0;
-let averageADC = 0;
-
-
-// Recent samples for calibration
-const recentADC = [];
-
-const MAX_RECENT_ADC = 512;
-
-
-// ==========================================
-// SAMPLE RATE
-// ==========================================
-
-let measuredSampleRate = 0;
-
-let rateCounter = 0;
-let rateStartTime = performance.now();
-
-
-// ==========================================
-// CALIBRATION
-// ==========================================
-
-let calibration = {
-    zeroADC: DEFAULT_ZERO_ADC,
-    // countsPerVolt: 8.4,
-    countsPerVolt: 8.93,
-    calibrated: false
-};
-
-loadCalibration();
-
-
-// ==========================================
-// CANVAS
-// ==========================================
-
-const WIDTH = canvas.width;
-const HEIGHT = canvas.height;
-
-const CENTER_X = WIDTH / 2;
-const CENTER_Y = HEIGHT / 2;
-
-let animationFrame = null;
-
-
-// ==========================================
-// CALIBRATION UI
-// ==========================================
-
-function createCalibrationUI() {
-
-    const panel = document.createElement("div");
-
-    panel.className = "calibration";
-
-    panel.innerHTML = `
-        <h3>Voltage Calibration</h3>
-
-        <div class="calibration-controls">
-            <button id="captureZero">Capture Zero</button>
-
-            <label>
-                Known Voltage:
-                <input
-                    type="number"
-                    id="knownVoltage"
-                    value="1.000"
-                    step="0.001"
-                >
-                V
-            </label>
-
-            <button id="captureReference">
-                Capture Reference
-            </button>
-        </div>
-
-        <div class="calibration-controls">
-            <button id="saveCalibration">
-                Save Calibration
-            </button>
-
-            <button id="resetCalibration">
-                Reset Calibration
-            </button>
-        </div>
-
-        <div class="calibration-status" id="calibrationStatus"></div>
-
-        <div class="warning">
-            Calibration instructions: First connect the input to a verified
-            zero-volt reference and capture zero. Then apply a known,
-            safe DC voltage and capture the reference. Never exceed the
-            safe input range of your circuit or the Nano's A0 pin.
-        </div>
-    `;
-
-    valueDisplay.after(panel);
-
-    document.getElementById("captureZero")
-        .addEventListener("click", captureZero);
-
-    document.getElementById("captureReference")
-        .addEventListener("click", captureReference);
-
-    document.getElementById("saveCalibration")
-        .addEventListener("click", saveCalibration);
-
-    document.getElementById("resetCalibration")
-        .addEventListener("click", resetCalibration);
-
-    updateCalibrationStatus();
+function addSample(a) {
+  if (a > adcMax()) return;
+  latest = a; samples[idx] = a; idx = (idx + 1) % MAXS; if (cnt < MAXS) cnt++;
+  rc++;
+  const now = performance.now();
+  if (now - rt >= 500) {
+    rate = rc / ((now - rt) / 1000); rc = 0; rt = now;
+    smRate = smRate ? smRate * 0.7 + rate * 0.3 : rate;
+  }
 }
 
-createCalibrationUI();
-
-
-// ==========================================
-// CALIBRATION FUNCTIONS
-// ==========================================
-
-function loadCalibration() {
-
-    try {
-
-        const saved = localStorage.getItem(CALIBRATION_KEY);
-
-        if (!saved) return;
-
-        const parsed = JSON.parse(saved);
-
-        if (
-            Number.isFinite(parsed.zeroADC) &&
-            Number.isFinite(parsed.countsPerVolt) &&
-            parsed.countsPerVolt !== 0
-        ) {
-            calibration = {
-                zeroADC: parsed.zeroADC,
-                countsPerVolt: parsed.countsPerVolt,
-                calibrated: parsed.calibrated === true
-            };
-        }
-
-    } catch (error) {
-
-        console.warn("Could not load calibration:", error);
-
+function parse(d) {
+  for (const b of d) {
+    switch (ps) {
+      case 0: if (b === H1) ps = 1; break;
+      case 1: ps = b === H2 ? 2 : (b === H1 ? 1 : 0); break;
+      case 2: pc = b; ps = pc ? 3 : 0; break;
+      case 3: lo = b; ps = 4; break;
+      case 4: addSample(lo | (b << 8)); ps = --pc > 0 ? 3 : 0; break;
     }
+  }
 }
 
-
-function getAverageADC() {
-
-    if (recentADC.length === 0) {
-        return null;
-    }
-
-    let total = 0;
-
-    for (let i = 0; i < recentADC.length; i++) {
-        total += recentADC[i];
-    }
-
-    return total / recentADC.length;
+async function readLoop() {
+  reader = port.readable.getReader();
+  try {
+    while (connected) { const { value, done } = await reader.read(); if (done) break; if (value) parse(value); }
+  } catch (e) { if (connected) console.error(e); }
+  finally { try { reader.releaseLock(); } catch { } reader = null; }
+  if (connected) disconnectNano();   // cable pulled
 }
 
-
-function updateCalibrationStatus() {
-
-    const status = document.getElementById("calibrationStatus");
-
-    if (!status) return;
-
-    status.innerHTML = `
-        Zero ADC: ${calibration.zeroADC.toFixed(2)}<br>
-        Counts per Volt: ${calibration.countsPerVolt.toFixed(4)}<br>
-        Calibration: ${calibration.calibrated ? "Calibrated" : "Not calibrated"}<br>
-        Recent ADC Average: ${
-            getAverageADC() === null
-                ? "Waiting for samples"
-                : getAverageADC().toFixed(2)
-        }
-    `;
-}
-
-
-function captureZero() {
-
-    if (!streaming || !connected) {
-
-        alert("Connect the Nano and start sampling first.");
-
-        return;
-    }
-
-    const average = getAverageADC();
-
-    if (average === null || recentADC.length < 20) {
-
-        alert("Not enough samples. Wait for the readings to stabilize.");
-
-        return;
-    }
-
-    calibration.zeroADC = average;
-    calibration.calibrated = false;
-
-    updateCalibrationStatus();
-
-    updateValueDisplay();
-
-    alert(
-        "Zero captured.\nADC: " + average.toFixed(2) +
-        "\nNow apply a known DC reference voltage."
-    );
-}
-
-
-function captureReference() {
-
-    if (!streaming || !connected) {
-
-        alert("Connect the Nano and start sampling first.");
-
-        return;
-    }
-
-    const knownVoltage = Number(
-        document.getElementById("knownVoltage").value
-    );
-
-    if (!Number.isFinite(knownVoltage) || knownVoltage === 0) {
-
-        alert("Enter a valid non-zero reference voltage.");
-
-        return;
-    }
-
-    const average = getAverageADC();
-
-    if (average === null || recentADC.length < 20) {
-
-        alert("Not enough samples. Wait for the readings to stabilize.");
-
-        return;
-    }
-
-    const difference = average - calibration.zeroADC;
-
-    if (Math.abs(difference) < 2) {
-
-        alert("ADC difference is too small. Check your reference voltage.");
-
-        return;
-    }
-
-    const countsPerVolt = difference / knownVoltage;
-
-    if (
-        !Number.isFinite(countsPerVolt) ||
-        Math.abs(countsPerVolt) < 0.01 ||
-        Math.abs(countsPerVolt) > 1023
-    ) {
-
-        alert("Calibration result is outside the allowed range.");
-
-        return;
-    }
-
-    calibration.countsPerVolt = countsPerVolt;
-    calibration.calibrated = true;
-
-    updateCalibrationStatus();
-
-    updateValueDisplay();
-
-    alert(
-        "Reference captured successfully.\n" +
-        "ADC: " + average.toFixed(2) + "\n" +
-        "Counts per Volt: " + countsPerVolt.toFixed(4)
-    );
-}
-
-
-function saveCalibration() {
-
-    try {
-
-        localStorage.setItem(
-            CALIBRATION_KEY,
-            JSON.stringify(calibration)
-        );
-
-        alert("Calibration saved.");
-
-    } catch (error) {
-
-        console.error(error);
-
-        alert("Could not save calibration in this browser.");
-    }
-}
-
-
-function resetCalibration() {
-
-    calibration = {
-        zeroADC: DEFAULT_ZERO_ADC,
-        countsPerVolt: 8.4,
-        calibrated: false
-    };
-
-    try {
-        localStorage.removeItem(CALIBRATION_KEY);
-    } catch (error) {
-        console.warn(error);
-    }
-
-    updateCalibrationStatus();
-
-    updateValueDisplay();
-}
-
-
-// ==========================================
-// VOLTAGE CONVERSION
-// ==========================================
-
-function adcToVoltage(adc) {
-
-    if (calibration.calibrated) {
-
-        return (
-            (adc - calibration.zeroADC) /
-            calibration.countsPerVolt
-        );
-
-    }
-
-    // Provisional estimate, not a verified calibration.
-    return (
-        (adc - calibration.zeroADC) *
-        ADC_REFERENCE /
-        ADC_MAX *
-        21
-    );
-}
-
-
-// ==========================================
-// SAMPLE HANDLING
-// ==========================================
-
-function addSample(adc) {
-
-    if (adc > ADC_MAX) return;
-
-    latestADC = adc;
-
-    latestVoltage = adcToVoltage(adc);
-
-    // Update circular buffer
-    if (sampleCount === MAX_SAMPLES) {
-
-        totalADC -= samples[sampleIndex];
-
-    } else {
-
-        sampleCount++;
-    }
-
-    samples[sampleIndex] = adc;
-
-    totalADC += adc;
-
-    sampleIndex++;
-
-    if (sampleIndex >= MAX_SAMPLES) {
-        sampleIndex = 0;
-    }
-
-    averageADC = totalADC / sampleCount;
-
-    // Recent calibration samples
-    recentADC.push(adc);
-
-    if (recentADC.length > MAX_RECENT_ADC) {
-        recentADC.shift();
-    }
-
-    // Sample rate estimation
-    rateCounter++;
-
-    const now = performance.now();
-
-    const elapsed = now - rateStartTime;
-
-    if (elapsed >= 500) {
-
-        measuredSampleRate =
-            rateCounter / (elapsed / 1000);
-
-        rateCounter = 0;
-
-        rateStartTime = now;
-    }
-
-    if (!paused) {
-        requestDraw();
-    }
-
-    updateUI();
-    // updateValueDisplay();
-}
-
-
-// ==========================================
-// VALUE DISPLAY
-// ==========================================
-
-function updateValueDisplay() {
-
-    const voltage = adcToVoltage(latestADC);
-
-    valueDisplay.textContent =
-        `ADC: ${latestADC} | ` +
-        `Voltage: ${voltage.toFixed(3)} V | ` +
-        `Average ADC: ${averageADC.toFixed(1)} | ` +
-        `Rate: ${measuredSampleRate.toFixed(0)} S/s`;
-
-    updateCalibrationStatus();
-}
-
-let lastUIUpdate = 0;
-
-function updateUI() {
-    const now = performance.now();
-
-    if (now - lastUIUpdate < 100) return;
-
-    lastUIUpdate = now;
-
-    updateValueDisplay();
-}
-
-
-// ==========================================
-// BINARY PACKET PARSER
-// Packet:
-// A5 5A COUNT ADC_LOW ADC_HIGH ...
-// ==========================================
-
-let parserState = 0;
-
-let packetCount = 0;
-let packetSamplesRead = 0;
-let lowByte = 0;
-
-
-function parseSerialBytes(data) {
-
-    for (let i = 0; i < data.length; i++) {
-
-        const byte = data[i];
-
-        switch (parserState) {
-
-            // Wait for first header byte
-            case 0:
-
-                if (byte === HEADER_1) {
-                    parserState = 1;
-                }
-
-                break;
-
-
-            // Wait for second header byte
-            case 1:
-
-                if (byte === HEADER_2) {
-
-                    parserState = 2;
-
-                } else if (byte === HEADER_1) {
-
-                    parserState = 1;
-
-                } else {
-
-                    parserState = 0;
-                }
-
-                break;
-
-
-            // Read sample count
-            case 2:
-
-                packetCount = byte;
-
-                packetSamplesRead = 0;
-
-                if (packetCount === 0) {
-
-                    parserState = 0;
-
-                } else {
-
-                    parserState = 3;
-                }
-
-                break;
-
-
-            // Read ADC low byte
-            case 3:
-
-                lowByte = byte;
-
-                parserState = 4;
-
-                break;
-
-
-            // Read ADC high byte
-            case 4: {
-
-                const adc = lowByte | (byte << 8);
-
-                addSample(adc);
-
-                packetSamplesRead++;
-
-                if (packetSamplesRead >= packetCount) {
-
-                    parserState = 0;
-
-                } else {
-
-                    parserState = 3;
-                }
-
-                break;
-            }
-        }
-    }
-}
-
-
-// ==========================================
-// SERIAL READING
-// ==========================================
-
-async function readSerial() {
-
-    if (!port || !port.readable) return;
-
-    reader = port.readable.getReader();
-
-    try {
-
-        while (connected) {
-
-            const { value, done } = await reader.read();
-
-            if (done) break;
-
-            if (value) {
-                parseSerialBytes(value);
-            }
-        }
-
-    } catch (error) {
-
-        if (connected) {
-            console.error("Serial read error:", error);
-        }
-
-    } finally {
-
-        try {
-            reader.releaseLock();
-        } catch (error) {
-            console.warn(error);
-        }
-
-        reader = null;
-    }
-}
-
-
-// ==========================================
-// SERIAL COMMANDS
-// ==========================================
-
-async function sendCommand(command) {
-
-    if (!writer || !connected) return;
-
-    try {
-
-        await writer.write(
-            new Uint8Array([command.charCodeAt(0)])
-        );
-
-    } catch (error) {
-
-        console.error("Command error:", error);
-
-    }
-}
-
-
-// ==========================================
-// CONNECT NANO
-// ==========================================
+const send = async c => { try { if (writer && connected) await writer.write(new Uint8Array([c.charCodeAt(0)])); } catch (e) { console.error(e); } };
 
 async function connectNano() {
-
-    if (!("serial" in navigator)) {
-
-        alert(
-            "Web Serial is not supported in this browser. " +
-            "Use Chrome or Edge on HTTPS or localhost."
-        );
-
-        return;
-    }
-
-    try {
-
-        port = await navigator.serial.requestPort();
-
-        await port.open({
-            baudRate: BAUD_RATE
-        });
-
-        connected = true;
-
-        writer = port.writable.getWriter();
-
-        connectBtn.disabled = true;
-
-        disconnectBtn.disabled = false;
-
-        streamBtn.disabled = false;
-
-        pauseBtn.disabled = false;
-
-        await sendCommand("0");
-
-        streaming = false;
-
-        streamBtn.textContent = "Start Sampling";
-
-        readTask = readSerial();
-
-        console.log("Nano connected.");
-
-    } catch (error) {
-
-        console.error("Connection error:", error);
-
-        alert("Could not connect to Arduino Nano.");
-
-        connected = false;
-
-        if (writer) {
-
-            try {
-                writer.releaseLock();
-            } catch (e) {}
-
-            writer = null;
-        }
-
-        if (port) {
-
-            try {
-                await port.close();
-            } catch (e) {}
-        }
-
-        port = null;
-    }
+  if (!("serial" in navigator)) return toast("Web Serial needs Chrome or Edge (HTTPS or localhost)");
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: BAUD });
+    connected = true; ps = 0;
+    writer = port.writable.getWriter();
+    await send("0");
+    readTask = readLoop();
+    setUI();
+  } catch (e) { console.error(e); toast("Could not connect"); connected = false; port = null; setUI(); }
 }
 
-
-// ==========================================
-// START / STOP SAMPLING
-// ==========================================
-
-async function toggleStreaming() {
-
-    if (!connected) {
-
-        alert("Connect the Nano first.");
-
-        return;
-    }
-
-    if (!streaming) {
-
-        streaming = true;
-
-        streamBtn.textContent = "Stop Sampling";
-
-        rateCounter = 0;
-
-        rateStartTime = performance.now();
-
-        await sendCommand("1");
-
-    } else {
-
-        streaming = false;
-
-        streamBtn.textContent = "Start Sampling";
-
-        await sendCommand("0");
-    }
+async function toggleStream() {
+  if (!connected) return;
+  streaming = !streaming;
+  if (streaming) { idx = cnt = 0; rc = 0; rt = performance.now(); paused = false; }
+  await send(streaming ? "1" : "0");
+  setUI();
 }
-
-
-// ==========================================
-// DISCONNECT
-// ==========================================
 
 async function disconnectNano() {
-
-    if (!connected) return;
-
-    streaming = false;
-
-    connected = false;
-
-    streamBtn.textContent = "Start Sampling";
-
-    try {
-
-        if (writer) {
-
-            await writer.write(
-                new Uint8Array([48])
-            );
-
-            writer.releaseLock();
-
-            writer = null;
-        }
-
-    } catch (error) {
-
-        console.warn("Writer cleanup:", error);
-    }
-
-    try {
-
-        if (reader) {
-            await reader.cancel();
-        }
-
-    } catch (error) {
-
-        console.warn("Reader cleanup:", error);
-    }
-
-    try {
-
-        if (port) {
-            await port.close();
-        }
-
-    } catch (error) {
-
-        console.warn("Port close:", error);
-    }
-
-    reader = null;
-    writer = null;
-    port = null;
-
-    connectBtn.disabled = false;
-
-    disconnectBtn.disabled = true;
-
-    streamBtn.disabled = true;
-
-    pauseBtn.disabled = true;
-
-    console.log("Nano disconnected.");
+  if (!connected) return;
+  connected = streaming = false;
+  try { if (writer) { await writer.write(new Uint8Array([48])); writer.releaseLock(); } } catch { }
+  try { if (reader) await reader.cancel(); } catch { }
+  try { await readTask; } catch { }
+  try { await port.close(); } catch { }
+  reader = writer = port = null; setUI();
 }
 
-
-// ==========================================
-// PAUSE DISPLAY
-// ==========================================
-
-function togglePause() {
-
-    paused = !paused;
-
-    pauseBtn.textContent = paused ? "Resume" : "Pause";
-
-    if (!paused) {
-        requestDraw();
-    }
+function setUI() {
+  $("connect").disabled = connected;
+  $("stream").disabled = $("disconnect").disabled = !connected;
+  $("pause").disabled = !connected;
+  $("stream").textContent = streaming ? "Stop" : "Run";
+  $("pause").textContent = paused ? "Resume" : "Hold";
+  $("dot").className = streaming ? "run" : connected ? "on" : "";
+  $("stat").textContent = streaming ? "Running" : connected ? "Connected" : "Disconnected";
 }
 
+// ---------- analysis (volts buffer, trigger, measurements) ----------
+const lin = new Uint16Array(MAXS), volts = new Float32Array(MAXS);
+let vn = 0, vRate = 0;
+const view = { start: 0, win: 2, trig: false, level: 0, pre: 0 };
 
-// ==========================================
-// DRAW GRID
-// ==========================================
-
-function drawGrid() {
-
-    ctx.fillStyle = "#050505";
-
-    ctx.fillRect(0, 0, WIDTH, HEIGHT);
-
-    ctx.lineWidth = 1;
-
-    // Vertical grid
-    for (let x = 0; x <= WIDTH; x += 100) {
-
-        ctx.beginPath();
-
-        ctx.strokeStyle = x === CENTER_X
-            ? "#555"
-            : "#252525";
-
-        ctx.moveTo(x, 0);
-
-        ctx.lineTo(x, HEIGHT);
-
-        ctx.stroke();
-    }
-
-    // Horizontal grid
-    for (let y = 0; y <= HEIGHT; y += 50) {
-
-        ctx.beginPath();
-
-        ctx.strokeStyle = y === CENTER_Y
-            ? "#555"
-            : "#252525";
-
-        ctx.moveTo(0, y);
-
-        ctx.lineTo(WIDTH, y);
-
-        ctx.stroke();
-    }
-
-    // Center reference point
-    ctx.fillStyle = "#888";
-
-    ctx.fillRect(CENTER_X - 2, CENTER_Y - 2, 4, 4);
+function snapshot() {
+  if (cnt < MAXS) { lin.set(samples.subarray(0, cnt)); return cnt; }
+  lin.set(samples.subarray(idx), 0); lin.set(samples.subarray(0, idx), MAXS - idx); return MAXS;
 }
 
-
-// ==========================================
-// GET SAMPLE FROM CIRCULAR BUFFER
-// ==========================================
-
-function getSampleFromEnd(offset) {
-
-    let index = sampleIndex - 1 - offset;
-
-    while (index < 0) {
-        index += MAX_SAMPLES;
+function computeView() {
+  const n = vn;
+  if (n < 2) { view.ok = false; return; }
+  view.ok = true;
+  let win = Math.round(vRate * TS[S.ti] * HD / 1000);
+  if (!(win >= 2)) win = Math.min(n, 500);
+  win = Math.min(win, n);
+  let mn = Infinity, mx = -Infinity;
+  for (let i = n - Math.min(n, win * 2); i < n; i++) { const v = volts[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+  const level = S.auto ? (mn + mx) / 2 : S.lvl;
+  const hy = Math.max(2 / Math.abs(cal.cpv), 0.05 * (mx - mn));
+  const pre = Math.floor(win * 0.1);
+  view.win = win; view.level = level; view.trig = false; view.pre = pre; view.start = n - win;
+  if (S.edge === "off" || n <= win + 8) return;
+  const up = S.edge === "rising";
+  for (let t = n - (win - pre) - 1; t >= Math.max(pre, 4); t--) {
+    const a = volts[t - 1], b = volts[t], f = volts[t - 4], g = volts[Math.min(n - 1, t + 3)];
+    const hit = up ? (a < level && b >= level && f < level - hy && g > level + hy)
+                   : (a > level && b <= level && f > level + hy && g < level - hy);
+    if (hit) {
+      const frac = b !== a ? (level - a) / (b - a) : 0;   // sub-sample position keeps the wave steady
+      view.start = (t - 1 + frac) - pre; view.trig = true; break;
     }
-
-    return samples[index];
+  }
 }
 
-
-// ==========================================
-// DRAW WAVEFORM
-// ==========================================
-
-function drawWaveform() {
-
-    drawGrid();
-
-    if (sampleCount < 2) return;
-
-    const selectedTimeDiv = Number(timeDiv.value);
-
-    const selectedVoltsDiv = Number(voltsDiv.value);
-
-    // Ten horizontal divisions across the display
-    const displayTimeMs = selectedTimeDiv * 10;
-
-    let visibleSamples = Math.round(
-        measuredSampleRate * displayTimeMs / 1000
-    );
-
-    // Fallback before sample rate has been measured
-    if (visibleSamples < 2) {
-        visibleSamples = Math.min(sampleCount, 500);
+function freq() {
+  const n = vn, m = Math.min(n, 8192), o = n - m;
+  if (m < 50 || vRate <= 0) return null;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = o; i < n; i++) { const v = volts[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+  const pp = mx - mn;
+  if (pp < Math.max(0.25, 4 / Math.abs(cal.cpv))) return null;
+  const mid = (mn + mx) / 2, low = mid - pp * 0.15;
+  let armed = false, first = 0, last = 0, c = 0;
+  for (let i = o + 1; i < n; i++) {
+    if (volts[i] < low) armed = true;
+    else if (armed && volts[i] >= mid) {
+      const p = i - 1 + (mid - volts[i - 1]) / (volts[i] - volts[i - 1] || 1);
+      if (!c) first = p; last = p; c++; armed = false;
     }
-
-    visibleSamples = Math.min(
-        visibleSamples,
-        sampleCount,
-        MAX_SAMPLES
-    );
-
-    const pixelsPerVolt = 50 / selectedVoltsDiv;
-
-    ctx.beginPath();
-
-    ctx.strokeStyle = "#00ff88";
-
-    ctx.lineWidth = 2;
-
-    ctx.lineJoin = "round";
-
-    ctx.lineCap = "round";
-
-    for (let i = 0; i < visibleSamples; i++) {
-
-        const offset = visibleSamples - 1 - i;
-
-        const adc = getSampleFromEnd(offset);
-
-        const voltage = adcToVoltage(adc);
-
-        const x = (
-            i / (visibleSamples - 1)
-        ) * WIDTH;
-
-        const y = CENTER_Y - (
-            voltage * pixelsPerVolt
-        );
-
-        if (i === 0) {
-
-            ctx.moveTo(x, y);
-
-        } else {
-
-            ctx.lineTo(x, y);
-        }
-    }
-
-    ctx.stroke();
-
-    // Current voltage marker
-    const markerY = CENTER_Y -
-        (latestVoltage * pixelsPerVolt);
-
-    if (markerY >= 0 && markerY <= HEIGHT) {
-
-        ctx.fillStyle = "#ffffff";
-
-        ctx.beginPath();
-
-        ctx.arc(WIDTH - 5, markerY, 4, 0, Math.PI * 2);
-
-        ctx.fill();
-    }
+  }
+  return c >= 2 ? (c - 1) / ((last - first) / vRate) : null;
 }
 
+// ---------- drawing ----------
+const cv = $("scope"), x = cv.getContext("2d");
+let W = 1, H = 1, col = {};
 
-// ==========================================
-// DRAW SCHEDULER
-// ==========================================
+function readColors() {
+  const c = getComputedStyle(document.documentElement), g = n => c.getPropertyValue(n).trim();
+  col = { bg: g("--s-bg"), grid: g("--s-grid"), axis: g("--s-axis"), text: g("--s-text"), trig: g("--trig"), trace: g("--accent") };
+}
+function resize() {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  W = r.width; H = r.height; cv.width = Math.round(W * d); cv.height = Math.round(H * d);
+  x.setTransform(d, 0, 0, d, 0, 0);
+}
+new ResizeObserver(resize).observe(cv);
 
-// let drawPending = false;
+const ln = (a, b, c, d) => { x.beginPath(); x.moveTo(a, b); x.lineTo(c, d); x.stroke(); };
+const fmtT = ms => ms < 1 ? ms * 1000 + " \u00b5s" : ms + " ms";
+const fmtV = v => (Math.abs(v) < 0.005 ? 0 : v).toFixed(2) + " V";
 
-// function requestDraw() {
+function draw() {
+  const dw = W / HD, dh = H / VD, vdiv = VS[S.vi];
+  const Y = v => H / 2 - (v / vdiv + S.pos) * dh;
+  x.fillStyle = col.bg; x.fillRect(0, 0, W, H); x.lineWidth = 1;
+  for (let i = 0; i <= HD; i++) { x.strokeStyle = i === HD / 2 ? col.axis : col.grid; ln(i * dw, 0, i * dw, H); }
+  for (let i = 0; i <= VD; i++) { x.strokeStyle = i === VD / 2 ? col.axis : col.grid; ln(0, i * dh, W, i * dh); }
+  x.strokeStyle = col.axis;
+  for (let i = 0; i <= HD * 5; i++) ln(i * dw / 5, H / 2 - 3, i * dw / 5, H / 2 + 3);
+  for (let i = 0; i <= VD * 5; i++) ln(W / 2 - 3, i * dh / 5, W / 2 + 3, i * dh / 5);
 
-//     if (drawPending) return;
+  x.font = "12px ui-monospace,Consolas,monospace"; x.fillStyle = col.text; x.textAlign = "left";
+  x.fillText(`${fmtT(TS[S.ti])}/div   ${vdiv} V/div`, 10, 18);
+  x.textAlign = "right";
+  x.fillText(paused ? "HOLD" : S.edge === "off" ? "FREE" : view.trig ? "TRIG'D" : "AUTO", W - 10, 18);
+  if (!view.ok) { x.textAlign = "center"; x.fillText("No signal: Connect, then press Run", W / 2, H / 2 - 12); return; }
 
-//     drawPending = true;
+  // trace
+  const { start, win } = view, spp = win / W;
+  x.beginPath();
+  if (spp > 2) {   // min/max per pixel column when zoomed far out
+    for (let px = 0; px < W; px++) {
+      const a = Math.max(0, Math.floor(start + px * spp)), b = Math.min(vn - 1, Math.floor(start + (px + 1) * spp));
+      if (b < a) continue;
+      let mn = Infinity, mx = -Infinity;
+      for (let i = a; i <= b; i++) { const v = volts[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+      px ? x.lineTo(px, Y(mx)) : x.moveTo(px, Y(mx)); x.lineTo(px, Y(mn));
+    }
+  } else {
+    const i0 = Math.max(0, Math.ceil(start) - 1), i1 = Math.min(vn - 1, Math.floor(start + win) + 1);
+    for (let i = i0; i <= i1; i++) {
+      const px = (i - start) / win * W;
+      i === i0 ? x.moveTo(px, Y(volts[i])) : x.lineTo(px, Y(volts[i]));
+    }
+  }
+  x.strokeStyle = col.trace; x.lineWidth = 2; x.lineJoin = "round";
+  if (S.theme === "dark") { x.shadowColor = col.trace; x.shadowBlur = 8; }
+  x.stroke(); x.shadowBlur = 0;
 
-//     animationFrame = requestAnimationFrame(() => {
-
-//         drawPending = false;
-
-//         if (!paused) {
-//             drawWaveform();
-//         }
-//     });
-// }
-
-
-// ==========================================
-// CONTROL EVENTS
-// ==========================================
-
-let drawPending = false;
-let lastDrawTime = 0;
-
-function requestDraw() {
-
-    if (drawPending) return;
-
-    const now = performance.now();
-
-    if (now - lastDrawTime < 33) return;
-
-    drawPending = true;
-
-    animationFrame = requestAnimationFrame(() => {
-
-        drawPending = false;
-
-        lastDrawTime = performance.now();
-
-        if (!paused) {
-            drawWaveform();
-        }
-    });
+  // markers: ground (left), trigger level (right)
+  x.fillStyle = col.trace; x.textAlign = "left";
+  const gy = Y(0); x.beginPath(); x.moveTo(0, gy - 6); x.lineTo(10, gy); x.lineTo(0, gy + 6); x.fill();
+  if (S.edge !== "off") {
+    const ty = Y(view.level);
+    x.strokeStyle = col.trig; x.setLineDash([4, 6]); x.globalAlpha = .5; ln(0, ty, W, ty); x.setLineDash([]); x.globalAlpha = 1;
+    x.fillStyle = col.trig; x.beginPath(); x.moveTo(W, ty - 6); x.lineTo(W - 10, ty); x.lineTo(W, ty + 6); x.fill();
+    if (view.trig) { const tx = view.pre / win * W; x.beginPath(); x.moveTo(tx - 5, 0); x.lineTo(tx + 5, 0); x.lineTo(tx, 8); x.fill(); }
+  }
 }
 
-connectBtn.addEventListener(
-    "click",
-    connectNano
-);
+// ---------- readouts ----------
+const CARDS = [["fq", "Frequency"], ["pd", "Period"], ["vpp", "Peak-Peak"], ["mx", "Max"], ["mn", "Min"], ["av", "Average"], ["rms", "RMS"], ["now", "Live"]];
+$("cards").innerHTML = CARDS.map(([i, l]) => `<div class="m"><span>${l}</span><b id="c_${i}">-</b></div>`).join("");
+const setC = (i, t) => $("c_" + i).textContent = t;
 
-streamBtn.addEventListener(
-    "click",
-    toggleStreaming
-);
+function readouts() {
+  if (view.ok) {
+    const a = Math.max(0, Math.ceil(view.start)), b = Math.min(vn - 1, Math.floor(view.start + view.win));
+    let mn = Infinity, mx = -Infinity, s = 0, q = 0;
+    for (let i = a; i <= b; i++) { const v = volts[i]; if (v < mn) mn = v; if (v > mx) mx = v; s += v; q += v * v; }
+    const c = b - a + 1;
+    setC("mx", fmtV(mx)); setC("mn", fmtV(mn)); setC("vpp", fmtV(mx - mn));
+    setC("av", fmtV(s / c)); setC("rms", fmtV(Math.sqrt(q / c)));
+    const f = freq();
+    setC("fq", f === null ? "-" : f >= 1000 ? (f / 1000).toFixed(2) + " kHz" : f.toFixed(1) + " Hz");
+    setC("pd", f === null ? "-" : 1 / f < 1 ? (1000 / f).toFixed(2) + " ms" : (1 / f).toFixed(2) + " s");
+  }
+  setC("now", fmtV((latest - cal.zero) / cal.cpv));
+  $("fRate").textContent = `Rate: ${Math.round(vRate)} S/s`;
+  $("fAdc").textContent = `ADC: ${latest}`;
+  if (!$("modal").hidden) calStatus();
+}
 
-pauseBtn.addEventListener(
-    "click",
-    togglePause
-);
+let lastR = 0;
+function frame(t) {
+  requestAnimationFrame(frame);
+  if (!paused) {
+    vn = snapshot(); vRate = smRate;
+    for (let i = 0; i < vn; i++) volts[i] = (lin[i] - cal.zero) / cal.cpv;
+  }
+  computeView(); draw();
+  if (t - lastR > 250) { lastR = t; readouts(); }
+}
 
-disconnectBtn.addEventListener(
-    "click",
-    disconnectNano
-);
+// ---------- calibration ----------
+function avgADC(n = 256) {
+  n = Math.min(n, cnt); if (n < 20 || !streaming) return null;
+  let t = 0; for (let i = 0; i < n; i++) t += samples[(idx - 1 - i + MAXS) % MAXS];
+  return t / n;
+}
+function calStatus() {
+  const a = avgADC();
+  $("calStat").innerHTML = `Zero ADC: ${cal.zero.toFixed(2)}<br>Counts/Volt: ${cal.cpv.toFixed(4)}<br>Live ADC avg: ${a === null ? "start sampling" : a.toFixed(2)}`;
+}
+$("capZero").onclick = () => {
+  const a = avgADC(); if (a === null) return toast("Connect and press Run first");
+  cal.zero = a; saveCal(); calStatus(); toast("Zero captured: " + a.toFixed(1));
+};
+$("capRef").onclick = () => {
+  const a = avgADC(), v = +$("known").value;
+  if (a === null) return toast("Connect and press Run first");
+  if (!v) return toast("Enter a non-zero voltage");
+  const d = a - cal.zero; if (Math.abs(d) < 2) return toast("Too close to zero, check the reference");
+  const c = d / v; if (Math.abs(c) < 0.01 || Math.abs(c) > adcMax()) return toast("Result out of range");
+  cal.cpv = c; saveCal(); calStatus(); toast("Counts/Volt: " + c.toFixed(3));
+};
+$("resetCal").onclick = () => { const k = (adcMax() + 1) / 1024; cal = { zero: 314 * k, cpv: 8.93 * k }; saveCal(); calStatus(); toast("Calibration reset"); };
+$("bits").onchange = e => {
+  const o = adcMax() + 1; S.bits = +e.target.value; const k = (adcMax() + 1) / o;
+  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); toast("Recalibrate for the new ADC"); calStatus();
+};
 
-timeDiv.addEventListener(
-    "change",
-    requestDraw
-);
+// ---------- controls ----------
+function pct(el) { el.style.setProperty("--p", (el.value - el.min) / (el.max - el.min) * 100 + "%"); }
+function syncControls() {
+  $("tS").value = S.ti; $("vS").value = S.vi; $("pS").value = S.pos; $("lS").value = S.lvl;
+  $("autoLvl").checked = S.auto; $("lS").disabled = S.auto; $("bits").value = S.bits;
+  $("tL").textContent = fmtT(TS[S.ti]); $("vL").textContent = VS[S.vi] + " V";
+  $("pL").textContent = (+S.pos).toFixed(1) + " div"; $("lL").textContent = S.auto ? "auto" : (+S.lvl).toFixed(1) + " V";
+  ["tS", "vS", "pS", "lS"].forEach(i => pct($(i)));
+  document.querySelectorAll("#edgeSeg button").forEach(b => b.classList.toggle("active", b.dataset.v === S.edge));
+  document.querySelectorAll("#themeSeg button").forEach(b => b.classList.toggle("active", b.dataset.v === S.theme));
+}
+[["tS", "ti"], ["vS", "vi"], ["pS", "pos"], ["lS", "lvl"]].forEach(([id, k]) =>
+  $(id).oninput = e => { S[k] = +e.target.value; if (k === "lvl") S.auto = false; syncControls(); saveS(); });
+$("autoLvl").onchange = e => { S.auto = e.target.checked; syncControls(); saveS(); };
+document.querySelectorAll("#edgeSeg button").forEach(b => b.onclick = () => { S.edge = b.dataset.v; syncControls(); saveS(); });
+document.querySelectorAll("#themeSeg button").forEach(b => b.onclick = () => { S.theme = b.dataset.v; applyTheme(); syncControls(); saveS(); });
+function applyTheme() { document.documentElement.dataset.theme = S.theme; readColors(); }
 
-voltsDiv.addEventListener(
-    "change",
-    requestDraw
-);
+$("connect").onclick = connectNano;
+$("stream").onclick = toggleStream;
+$("disconnect").onclick = disconnectNano;
+$("pause").onclick = () => { paused = !paused; setUI(); };
+$("settingsBtn").onclick = () => { $("modal").hidden = false; calStatus(); };
+const closeM = () => $("modal").hidden = true;
+$("closeModal").onclick = closeM;
+$("modal").onclick = e => { if (e.target.id === "modal") closeM(); };
+addEventListener("keydown", e => { if (e.key === "Escape") closeM(); });
 
+let tt; function toast(m) { const t = $("toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(() => t.classList.remove("show"), 2200); }
 
-// ==========================================
-// INITIAL STATE
-// ==========================================
-
-disconnectBtn.disabled = true;
-
-streamBtn.disabled = true;
-
-pauseBtn.disabled = true;
-
-drawGrid();
-
-updateValueDisplay();
-
-console.log("Web Oscilloscope ready.");
+// ---------- start ----------
+applyTheme(); syncControls(); setUI(); resize();
+requestAnimationFrame(frame);
