@@ -1,7 +1,7 @@
 "use strict";
 
 // ---------- constants & persisted state ----------
-const BAUD = 1000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8, FPS = 30;
+const BAUD = 2000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8, FPS = 30;
 const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
 const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
 const $ = id => document.getElementById(id);
@@ -24,26 +24,62 @@ let rate = 0, smRate = 0, rc = 0, rt = performance.now();
 let ps = 0, pc = 0, lo = 0;
 
 // parses a chunk straight into the ring buffer (one clock read per chunk, not per sample)
+// function parse(d) {
+//   const mx = adcMax();
+//   let st = ps, c = pc, l = lo, i = idx, n = cnt, add = 0, last = latest;
+//   for (let k = 0, len = d.length; k < len; k++) {
+//     const b = d[k];
+//     if (st === 3) { l = b; st = 4; }
+//     else if (st === 4) {
+//       const a = l | (b << 8);
+//       if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
+//       st = --c > 0 ? 3 : 0;
+//     }
+//     else if (st === 0) { if (b === H1) st = 1; }
+//     else if (st === 1) { st = b === H2 ? 2 : (b === H1 ? 1 : 0); }
+//     else { c = b; st = c ? 3 : 0; }
+//   }
+//   ps = st; pc = c; lo = l; idx = i; cnt = n; latest = last; total += add; rc += add;
+//   const now = performance.now();
+//   if (now - rt >= 500) {
+//     rate = rc / ((now - rt) / 1000); rc = 0; rt = now;
+//     smRate = smRate ? smRate * 0.7 + rate * 0.3 : rate;
+//   }
+// }
+
+const pk = new Uint16Array(255);
+// let pn = 0, px = 0, bad = 0;
+let pn = 0, px = 0, bad = 0, good = 0;
+
 function parse(d) {
   const mx = adcMax();
-  let st = ps, c = pc, l = lo, i = idx, n = cnt, add = 0, last = latest;
+  let st = ps, c = pc, l = lo, i = idx, n = cnt, add = 0, last = latest, k2 = pn, x = px;
   for (let k = 0, len = d.length; k < len; k++) {
     const b = d[k];
     if (st === 3) { l = b; st = 4; }
     else if (st === 4) {
-      const a = l | (b << 8);
-      if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
-      st = --c > 0 ? 3 : 0;
+      pk[k2++] = l | (b << 8); x ^= l ^ b;
+      st = --c > 0 ? 3 : 5;
+    }
+    else if (st === 5) {   // checksum: keep the packet only if it matches
+      if (b === x) {
+        good++
+        for (let j = 0; j < k2; j++) {
+          const a = pk[j];
+          if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
+        }
+      } else bad++;
+      st = 0;
     }
     else if (st === 0) { if (b === H1) st = 1; }
     else if (st === 1) { st = b === H2 ? 2 : (b === H1 ? 1 : 0); }
-    else { c = b; st = c ? 3 : 0; }
+    else { c = b; k2 = 0; x = 0; st = c ? 3 : 0; }
   }
-  ps = st; pc = c; lo = l; idx = i; cnt = n; latest = last; total += add; rc += add;
+  ps = st; pc = c; lo = l; pn = k2; px = x; idx = i; cnt = n; latest = last; total += add; rc += add;
   const now = performance.now();
-  if (now - rt >= 500) {
+  if (now - rt >= 1000) {
     rate = rc / ((now - rt) / 1000); rc = 0; rt = now;
-    smRate = smRate ? smRate * 0.7 + rate * 0.3 : rate;
+    smRate = smRate ? smRate * 0.5 + rate * 0.5 : rate;
   }
 }
 
@@ -62,7 +98,8 @@ async function connectNano() {
   if (!("serial" in navigator)) return toast("Web Serial needs Chrome or Edge (HTTPS or localhost)");
   try {
     port = await navigator.serial.requestPort();
-    await port.open({ baudRate: BAUD });
+    // await port.open({ baudRate: BAUD });
+    await port.open({ baudRate: BAUD, bufferSize: 1 << 20 });
     connected = true; ps = 0;
     writer = port.writable.getWriter();
     await send("0");
@@ -74,7 +111,8 @@ async function connectNano() {
 async function toggleStream() {
   if (!connected) return;
   streaming = !streaming;
-  if (streaming) { idx = cnt = 0; rc = 0; rt = performance.now(); paused = false; }
+  // if (streaming) { idx = cnt = 0; rc = 0; rt = performance.now(); paused = false; }
+  if (streaming) { idx = cnt = 0; bad = good = 0; rc = 0; rt = performance.now(); paused = false; }
   await send(streaming ? "1" : "0");
   setUI();
 }
@@ -272,7 +310,9 @@ function readouts() {
   }
   setC("now", fmtV((latest - cal.zero) / cal.cpv));
   $("fRate").textContent = `Rate: ${Math.round(vRate)} S/s`;
-  $("fAdc").textContent = `ADC: ${latest}`;
+  // $("fAdc").textContent = `ADC: ${latest}`;
+  // $("fAdc").textContent = `ADC: ${latest} | Bad packets: ${bad}`;
+  $("fAdc").textContent = `ADC: ${latest} | Bad: ${bad} (${(100 * bad / Math.max(1, bad + good)).toFixed(2)}%)`;
   if (!$("modal").hidden) calStatus();
 }
 
