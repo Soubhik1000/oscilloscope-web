@@ -26,18 +26,22 @@ adc_continuous_handle_t adc = NULL;
 adc_continuous_config_t cfg = {};
 adc_digi_pattern_config_t pat = {};
 bool streaming = false;
+esp_err_t initErr = ESP_OK;
 uint16_t batch[BATCH];
 uint8_t nb = 0;
+uint16_t prevV = 0xFFFF;             // last raw sample, for the 2-sample sliding average
 
 void adcSetup() {
   adc_continuous_handle_cfg_t hc = {};
   hc.max_store_buf_size = 8192;
   hc.conv_frame_size = 256;
-  adc_continuous_new_handle(&hc, &adc);
+  esp_err_t e = adc_continuous_new_handle(&hc, &adc);
+  if (e) initErr = e;
 
   adc_unit_t unit;
   adc_channel_t ch;
-  adc_continuous_io_to_channel(ADC_PIN, &unit, &ch);
+  e = adc_continuous_io_to_channel(ADC_PIN, &unit, &ch);
+  if (e) initErr = e;
   pat.atten = ADC_ATTEN_DB_12;          // about 0 to 3.1 V usable
   pat.channel = ch;
   pat.unit = unit;
@@ -48,7 +52,8 @@ void adcSetup() {
   cfg.sample_freq_hz = RATE_F;
   cfg.conv_mode = ADC_CONV_SINGLE_UNIT_1;
   cfg.format = ADC_FORMAT;
-  adc_continuous_config(adc, &cfg);
+  e = adc_continuous_config(adc, &cfg);
+  if (e) initErr = e;
 }
 
 void drain() {
@@ -57,7 +62,12 @@ void drain() {
   while (adc_continuous_read(adc, tmp, sizeof(tmp), &n, 0) == ESP_OK) {}
 }
 
-void startAdc() { nb = 0; adc_continuous_start(adc); streaming = true; }
+void startAdc() {
+  nb = 0; prevV = 0xFFFF;
+  esp_err_t e = adc_continuous_start(adc);
+  if (e) { Serial.printf("ERR start: %s\n", esp_err_to_name(e)); return; }
+  streaming = true;
+}
 void stopAdc()  { adc_continuous_stop(adc); streaming = false; drain(); }
 
 void setRate(uint32_t hz) {
@@ -91,7 +101,10 @@ void setup() {
 void loop() {
   while (Serial.available() > 0) {
     char c = Serial.read();
-    if (c == '1' && !streaming) startAdc();
+    if (c == '1' && !streaming) {
+      if (initErr) Serial.printf("ERR init: %s\n", esp_err_to_name(initErr));   // text is ignored by the web page
+      else startAdc();
+    }
     else if (c == '0' && streaming) stopAdc();
     else if (c == 'F') setRate(RATE_F);
     else if (c == 'M') setRate(RATE_M);
@@ -104,7 +117,9 @@ void loop() {
   if (adc_continuous_read(adc, raw, sizeof(raw), &n, 10) != ESP_OK) return;
   for (uint32_t i = 0; i + SOC_ADC_DIGI_RESULT_BYTES <= n; i += SOC_ADC_DIGI_RESULT_BYTES) {
     adc_digi_output_data_t *p = (adc_digi_output_data_t *)&raw[i];
-    batch[nb++] = ADC_VALUE(p) & 0x0FFF;
+    uint16_t v = ADC_VALUE(p) & 0x0FFF;
+    batch[nb++] = (prevV == 0xFFFF) ? v : (v + prevV) >> 1;   // smooths noise, keeps the full rate
+    prevV = v;
     if (nb == BATCH) { sendBatch(); nb = 0; }
   }
 }

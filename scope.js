@@ -1,7 +1,7 @@
 "use strict";
 
 // ---------- constants & persisted state ----------
-const BAUD = 2000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8, FPS = 20;
+const BAUD = 2000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, H3 = 0x5B, HD = 10, VD = 8, FPS = 20;
 const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
 const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
 const $ = id => document.getElementById(id);
@@ -9,11 +9,14 @@ const load = (k, d) => { try { return Object.assign(d, JSON.parse(localStorage.g
 const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { } };
 
 let S = load("nanoScopeSettingsV1", { theme: "dark", bits: 10, ti: 5, vi: 3, pos: 0, edge: "rising", lvl: 0, auto: true, sr: "A" });
-let cal = load("nanoScopeCalibrationV2", { zero: 314, cpv: 8.93 });   // cpv = ADC counts per volt
+if (S.bits !== 12) S.bits = 10;
+// each device type (10-bit Nano, 12-bit ESP32) keeps its own calibration
+const calKey = b => b === 10 ? "nanoScopeCalibrationV2" : "nanoScopeCalibrationV2_" + b;
+const calDef = b => b === 10 ? { zero: 314, cpv: 8.93 } : { zero: 1950, cpv: 59 };   // cpv = ADC counts per volt
+let cal = load(calKey(S.bits), calDef(S.bits));
 const saveS = () => store("nanoScopeSettingsV1", S);
-const saveCal = () => store("nanoScopeCalibrationV2", cal);
+const saveCal = () => store(calKey(S.bits), cal);
 const adcMax = () => (1 << S.bits) - 1;
-if (S.bits === 8) { S.bits = 10; cal.zero *= 4; cal.cpv *= 4; saveS(); saveCal(); }   // 8-bit mode was removed
 
 // ---------- serial + sample buffer ----------
 let port, reader, writer, readTask;
@@ -21,14 +24,14 @@ let connected = false, streaming = false, paused = false;
 const samples = new Uint16Array(MAXS);
 let idx = 0, cnt = 0, latest = 0, total = 0;
 let rate = 0, smRate = 0, rc = 0, rt = performance.now();
-let ps = 0, pc = 0, lo = 0;
+let ps = 0, pc = 0, lo = 0, pb = 10, det = 0, rxBytes = 0, noDataT = Infinity;
 
 // parses a chunk; a packet is only kept if its XOR checksum matches
 const pk = new Uint16Array(255);
 let pn = 0, px = 0, bad = 0, good = 0;
 
 function parse(d) {
-  const mx = adcMax();
+  rxBytes += d.length;
   let st = ps, c = pc, l = lo, i = idx, n = cnt, add = 0, last = latest, k2 = pn, x = px;
   for (let k = 0, len = d.length; k < len; k++) {
     const b = d[k];
@@ -39,7 +42,8 @@ function parse(d) {
     }
     else if (st === 5) {
       if (b === x) {
-        good++;
+        good++; det = pb;
+        const mx = (1 << pb) - 1;
         for (let j = 0; j < k2; j++) {
           const a = pk[j];
           if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
@@ -48,10 +52,11 @@ function parse(d) {
       st = 0;
     }
     else if (st === 0) { if (b === H1) st = 1; }
-    else if (st === 1) { st = b === H2 ? 2 : (b === H1 ? 1 : 0); }
+    else if (st === 1) { if (b === H2 || b === H3) { pb = b === H3 ? 12 : 10; st = 2; } else st = b === H1 ? 1 : 0; }
     else { c = b; k2 = 0; x = 0; st = c ? 3 : 0; }
   }
   ps = st; pc = c; lo = l; pn = k2; px = x; idx = i; cnt = n; latest = last; total += add; rc += add;
+  if (det && det !== S.bits) applyBits(det);
   const now = performance.now();
   if (now - rt >= 1000) {
     rate = rc / ((now - rt) / 1000); rc = 0; rt = now;
@@ -88,7 +93,7 @@ async function connectNano() {
   try {
     port = await navigator.serial.requestPort();
     await port.open({ baudRate: BAUD, bufferSize: 1 << 20 });
-    connected = true; ps = 0;
+    connected = true; ps = 0; rxBytes = 0;
     writer = port.writable.getWriter();
     await send("0");
     readTask = readLoop();
@@ -99,7 +104,7 @@ async function connectNano() {
 async function toggleStream() {
   if (!connected) return;
   streaming = !streaming;
-  if (streaming) { idx = cnt = 0; bad = good = 0; paused = false; resetAuto(); await sendRate(); }
+  if (streaming) { idx = cnt = 0; bad = good = rxBytes = 0; noDataT = performance.now() + 3000; paused = false; resetAuto(); await sendRate(); }
   await send(streaming ? "1" : "0");
   setUI();
 }
@@ -178,16 +183,18 @@ function freq() {
   for (let k = 0; k < m; k++) { const v = samples[(o + k) & MASK]; if (v < mn) mn = v; if (v > mx) mx = v; }
   const pp = mx - mn;
   if (pp < Math.max(0.25 * Math.abs(cal.cpv), 4)) return null;
-  const mid = (mn + mx) / 2, low = mid - pp * 0.15;
-  let armed = false, first = 0, last = 0, c = 0, prev = samples[o];
+  const mid = (mn + mx) / 2, low = mid - pp * 0.25, high = mid + pp * 0.25;
+  let armed = false, first = 0, last = 0, c = 0;
   for (let k = 1; k < m; k++) {
     const v = samples[(o + k) & MASK];
     if (v < low) armed = true;
-    else if (armed && v >= mid) {
-      const p = k - 1 + (mid - prev) / (v - prev || 1);
+    else if (armed && v >= high) {
+      let j = k;
+      while (j > 1 && samples[(o + j - 1) & MASK] >= mid) j--;   // walk back to where it crossed the middle
+      const a = samples[(o + j - 1) & MASK], b = samples[(o + j) & MASK];
+      const p = j - 1 + (mid - a) / (b - a || 1);
       if (!c) first = p; last = p; c++; armed = false;
     }
-    prev = v;
   }
   return c >= 2 ? (c - 1) / ((last - first) / r) : null;
 }
@@ -298,7 +305,7 @@ function readouts() {
   }
   setC("now", fmtV((latest - cal.zero) / cal.cpv));
   $("fRate").textContent = `Rate: ${Math.round(vRate)} S/s`;
-  $("fAdc").textContent = `ADC: ${latest} | Bad: ${bad} (${(100 * bad / Math.max(1, bad + good)).toFixed(2)}%)`;
+  $("fAdc").textContent = `ADC: ${latest} | Bad: ${bad} (${(100 * bad / Math.max(1, bad + good)).toFixed(2)}%) | RX: ${(rxBytes / 1024) | 0} KB`;
   if (!$("modal").hidden) calStatus();
 }
 
@@ -337,11 +344,15 @@ $("capRef").onclick = () => {
   const c = d / v; if (Math.abs(c) < 0.01 || Math.abs(c) > adcMax()) return toast("Result out of range");
   cal.cpv = c; saveCal(); calStatus(); dirty = true; toast("Counts/Volt: " + c.toFixed(3));
 };
-$("resetCal").onclick = () => { const k = (adcMax() + 1) / 1024; cal = { zero: 314 * k, cpv: 8.93 * k }; saveCal(); calStatus(); dirty = true; toast("Calibration reset"); };
-$("bits").onchange = e => {
-  const o = adcMax() + 1; S.bits = +e.target.value; const k = (adcMax() + 1) / o;
-  cal.zero *= k; cal.cpv *= k; saveCal(); saveS(); dirty = true; toast("Recalibrate for the new ADC"); calStatus();
-};
+$("resetCal").onclick = () => { cal = calDef(S.bits); saveCal(); calStatus(); dirty = true; toast("Calibration reset"); };
+// the device announces its resolution in every packet header (5A = 10-bit Nano, 5B = 12-bit ESP32)
+function applyBits(b) {
+  if (b === S.bits) return;
+  S.bits = b; saveS();
+  cal = load(calKey(b), calDef(b));
+  smRate = 0; dirty = true; syncControls(); calStatus();
+  toast(b === 12 ? "12-bit device detected (ESP32)" : "10-bit device detected (Nano)");
+}
 
 // ---------- controls ----------
 function pct(el) { el.style.setProperty("--p", (el.value - el.min) / (el.max - el.min) * 100 + "%"); }
@@ -378,3 +389,11 @@ let tt; function toast(m) { const t = $("toast"); t.textContent = m; t.classList
 // ---------- start ----------
 applyTheme(); syncControls(); setUI(); resize();
 requestAnimationFrame(frame);
+
+// warn if Run was pressed and the board never sent a single byte
+setInterval(() => {
+  if (streaming && rxBytes === 0 && performance.now() > noDataT) {
+    noDataT = Infinity;
+    toast("No data from the board. Check the port, USB CDC On Boot, then Stop and Run");
+  }
+}, 500);

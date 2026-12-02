@@ -62,14 +62,14 @@
     </div>
 
     <h4>Hardware</h4>
-    <label>ADC resolution
-      <select id="bits"><option value="10">10-bit (Arduino Nano)</option><option value="12">12-bit (ESP32)</option></select>
+    <label>ADC resolution (auto)
+      <select id="bits" disabled><option value="10">10-bit (Arduino Nano)</option><option value="12">12-bit (ESP32)</option></select>
     </label>
 
     <label>Sample rate
       <select id="sr">
         <option value="A">Auto</option>
-        <option value="F">Fast (~77 kS/s)</option>
+        <option value="F">Fast (~77-80 kS/s)</option>
         <option value="M">Normal (~38 kS/s)</option>
         <option value="S">Slow (~19 kS/s)</option>
       </select>
