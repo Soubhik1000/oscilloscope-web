@@ -1,14 +1,14 @@
 "use strict";
 
 // ---------- constants & persisted state ----------
-const BAUD = 2000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8, FPS = 30;
+const BAUD = 2000000, MAXS = 65536, MASK = MAXS - 1, H1 = 0xA5, H2 = 0x5A, HD = 10, VD = 8, FPS = 20;
 const TS = [0.5, 1, 2, 5, 10, 20, 50, 100, 200];   // ms/div
 const VS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];       // V/div
 const $ = id => document.getElementById(id);
 const load = (k, d) => { try { return Object.assign(d, JSON.parse(localStorage.getItem(k))); } catch { return d; } };
 const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { } };
 
-let S = load("nanoScopeSettingsV1", { theme: "dark", bits: 10, ti: 5, vi: 3, pos: 0, edge: "rising", lvl: 0, auto: true });
+let S = load("nanoScopeSettingsV1", { theme: "dark", bits: 10, ti: 5, vi: 3, pos: 0, edge: "rising", lvl: 0, auto: true, sr: "A" });
 let cal = load("nanoScopeCalibrationV2", { zero: 314, cpv: 8.93 });   // cpv = ADC counts per volt
 const saveS = () => store("nanoScopeSettingsV1", S);
 const saveCal = () => store("nanoScopeCalibrationV2", cal);
@@ -23,32 +23,8 @@ let idx = 0, cnt = 0, latest = 0, total = 0;
 let rate = 0, smRate = 0, rc = 0, rt = performance.now();
 let ps = 0, pc = 0, lo = 0;
 
-// parses a chunk straight into the ring buffer (one clock read per chunk, not per sample)
-// function parse(d) {
-//   const mx = adcMax();
-//   let st = ps, c = pc, l = lo, i = idx, n = cnt, add = 0, last = latest;
-//   for (let k = 0, len = d.length; k < len; k++) {
-//     const b = d[k];
-//     if (st === 3) { l = b; st = 4; }
-//     else if (st === 4) {
-//       const a = l | (b << 8);
-//       if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
-//       st = --c > 0 ? 3 : 0;
-//     }
-//     else if (st === 0) { if (b === H1) st = 1; }
-//     else if (st === 1) { st = b === H2 ? 2 : (b === H1 ? 1 : 0); }
-//     else { c = b; st = c ? 3 : 0; }
-//   }
-//   ps = st; pc = c; lo = l; idx = i; cnt = n; latest = last; total += add; rc += add;
-//   const now = performance.now();
-//   if (now - rt >= 500) {
-//     rate = rc / ((now - rt) / 1000); rc = 0; rt = now;
-//     smRate = smRate ? smRate * 0.7 + rate * 0.3 : rate;
-//   }
-// }
-
+// parses a chunk; a packet is only kept if its XOR checksum matches
 const pk = new Uint16Array(255);
-// let pn = 0, px = 0, bad = 0;
 let pn = 0, px = 0, bad = 0, good = 0;
 
 function parse(d) {
@@ -61,9 +37,9 @@ function parse(d) {
       pk[k2++] = l | (b << 8); x ^= l ^ b;
       st = --c > 0 ? 3 : 5;
     }
-    else if (st === 5) {   // checksum: keep the packet only if it matches
+    else if (st === 5) {
       if (b === x) {
-        good++
+        good++;
         for (let j = 0; j < k2; j++) {
           const a = pk[j];
           if (a <= mx) { samples[i] = a; i = (i + 1) & MASK; if (n < MAXS) n++; last = a; add++; }
@@ -94,11 +70,23 @@ async function readLoop() {
 
 const send = async c => { try { if (writer && connected) await writer.write(new Uint8Array([c.charCodeAt(0)])); } catch (e) { console.error(e); } };
 
+// sample rate: F ~77k, M ~38k, S ~19k S/s (ADC prescaler on the Nano). Auto steps down if packets get corrupted.
+const LV = ["F", "M", "S"];
+let lvlNow = "F", awB = 0, awG = 0, awT = 0;
+const sendRate = () => { smRate = 0; rc = 0; rt = performance.now(); return send(S.sr === "A" ? lvlNow : S.sr); };
+function resetAuto() { lvlNow = S.sr === "A" ? "F" : S.sr; awB = bad; awG = good; awT = performance.now() + 5000; }
+function autoRate() {
+  const now = performance.now();
+  if (S.sr !== "A" || !streaming || now < awT) return;
+  const db = bad - awB, dg = good - awG; awB = bad; awG = good; awT = now + 3000;
+  const i = LV.indexOf(lvlNow);
+  if (db / Math.max(1, db + dg) > 0.05 && i < 2) { lvlNow = LV[i + 1]; sendRate(); toast("Auto: slower sampling for a clean link"); }
+}
+
 async function connectNano() {
   if (!("serial" in navigator)) return toast("Web Serial needs Chrome or Edge (HTTPS or localhost)");
   try {
     port = await navigator.serial.requestPort();
-    // await port.open({ baudRate: BAUD });
     await port.open({ baudRate: BAUD, bufferSize: 1 << 20 });
     connected = true; ps = 0;
     writer = port.writable.getWriter();
@@ -111,8 +99,7 @@ async function connectNano() {
 async function toggleStream() {
   if (!connected) return;
   streaming = !streaming;
-  // if (streaming) { idx = cnt = 0; rc = 0; rt = performance.now(); paused = false; }
-  if (streaming) { idx = cnt = 0; bad = good = 0; rc = 0; rt = performance.now(); paused = false; }
+  if (streaming) { idx = cnt = 0; bad = good = 0; paused = false; resetAuto(); await sendRate(); }
   await send(streaming ? "1" : "0");
   setUI();
 }
@@ -206,7 +193,7 @@ function freq() {
 }
 
 // ---------- drawing ----------
-const cv = $("scope"), x = cv.getContext("2d", { alpha: false });
+const cv = $("scope"), x = cv.getContext("2d", { alpha: false, desynchronized: true });
 let W = 1, H = 1, col = {};
 let dirty = true, lastTotal = -1, lastR = 0, lastF = 0;
 
@@ -296,6 +283,7 @@ $("cards").innerHTML = CARDS.map(([i, l]) => `<div class="m"><span>${l}</span><b
 const setC = (i, t) => $("c_" + i).textContent = t;
 
 function readouts() {
+  autoRate();
   if (view.ok) {
     const a = Math.max(0, Math.ceil(view.start)), b = Math.min(vn - 1, Math.floor(view.start + view.win));
     let mn = Infinity, mx = -Infinity, s = 0, q = 0;
@@ -310,8 +298,6 @@ function readouts() {
   }
   setC("now", fmtV((latest - cal.zero) / cal.cpv));
   $("fRate").textContent = `Rate: ${Math.round(vRate)} S/s`;
-  // $("fAdc").textContent = `ADC: ${latest}`;
-  // $("fAdc").textContent = `ADC: ${latest} | Bad packets: ${bad}`;
   $("fAdc").textContent = `ADC: ${latest} | Bad: ${bad} (${(100 * bad / Math.max(1, bad + good)).toFixed(2)}%)`;
   if (!$("modal").hidden) calStatus();
 }
@@ -362,7 +348,7 @@ function pct(el) { el.style.setProperty("--p", (el.value - el.min) / (el.max - e
 function syncControls() {
   dirty = true;
   $("tS").value = S.ti; $("vS").value = S.vi; $("pS").value = S.pos; $("lS").value = S.lvl;
-  $("autoLvl").checked = S.auto; $("lS").disabled = S.auto; $("bits").value = S.bits;
+  $("sr").value = S.sr; $("autoLvl").checked = S.auto; $("lS").disabled = S.auto; $("bits").value = S.bits;
   $("tL").textContent = fmtT(TS[S.ti]); $("vL").textContent = VS[S.vi] + " V";
   $("pL").textContent = (+S.pos).toFixed(1) + " div"; $("lL").textContent = S.auto ? "auto" : (+S.lvl).toFixed(1) + " V";
   ["tS", "vS", "pS", "lS"].forEach(i => pct($(i)));
@@ -371,6 +357,7 @@ function syncControls() {
 }
 [["tS", "ti"], ["vS", "vi"], ["pS", "pos"], ["lS", "lvl"]].forEach(([id, k]) =>
   $(id).oninput = e => { S[k] = +e.target.value; if (k === "lvl") S.auto = false; syncControls(); saveS(); });
+$("sr").onchange = e => { S.sr = e.target.value; saveS(); resetAuto(); sendRate(); };
 $("autoLvl").onchange = e => { S.auto = e.target.checked; syncControls(); saveS(); };
 document.querySelectorAll("#edgeSeg button").forEach(b => b.onclick = () => { S.edge = b.dataset.v; syncControls(); saveS(); });
 document.querySelectorAll("#themeSeg button").forEach(b => b.onclick = () => { S.theme = b.dataset.v; applyTheme(); syncControls(); saveS(); });
