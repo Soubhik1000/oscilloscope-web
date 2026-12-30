@@ -159,6 +159,8 @@ NanoScope/
 ├── index.html
 ├── scope.js
 ├── style.js
+|
+├── PCB_Oscilloscope-Circuit-(Nano And ESP32).pdf
 │
 ├── assets/
 │   ├── screenshots/
